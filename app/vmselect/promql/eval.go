@@ -1843,6 +1843,9 @@ func evalRollupFuncNoCache(qt *querytracer.Tracer, ec *EvalConfig, funcName stri
 		return nil, nil
 	}
 	qs.addSeriesFetched(rssLen)
+	if esf := getEdgeSamplesFilter(funcName, rcs); esf != nil {
+		rss.SetEdgeSamplesFilter(esf)
+	}
 
 	// Verify timeseries fit available memory during rollup calculations.
 	timeseriesLen := rssLen
@@ -1916,6 +1919,33 @@ func getRollupMemoryLimiter() *memoryLimiter {
 		rollupMemoryLimiter.MaxSize = uint64(memory.Allowed()) / 4
 	})
 	return &rollupMemoryLimiter
+}
+
+// getEdgeSamplesFilter returns non-nil filter if funcName needs only the first or the last sample
+// per lookbehind window, so there is no need to unpack all the samples on the window.
+//
+// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/7375
+func getEdgeSamplesFilter(funcName string, rcs []*rollupConfig) *netstorage.EdgeSamplesFilter {
+	funcName = strings.ToLower(funcName)
+	first, ok := rollupFuncsNeedFirstSample[funcName]
+	if !ok || len(rcs) != 1 {
+		return nil
+	}
+	rc := rcs[0]
+	window := rc.Window
+	if window <= 0 {
+		if rc.MayAdjustWindow {
+			// The window depends on the interval between samples. See rollupConfig.doInternal
+			return nil
+		}
+		window = rc.Step
+	}
+	return &netstorage.EdgeSamplesFilter{
+		Timestamps:    rc.Timestamps,
+		Window:        window,
+		First:         first,
+		DropStaleNaNs: !*noStaleMarkers && funcName != "default_rollup",
+	}
 }
 
 func maxSilenceInterval() int64 {

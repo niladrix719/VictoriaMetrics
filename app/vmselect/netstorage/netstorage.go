@@ -19,6 +19,7 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/app/vmstorage"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/cgroup"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/decimal"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fasttime"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/flagutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/querytracer"
@@ -64,9 +65,19 @@ func (r *Result) reset() {
 type Results struct {
 	tr storage.TimeRange
 
+	// esf is an optional filter for skipping the unpacking of unneeded blocks.
+	esf *EdgeSamplesFilter
+
 	packedTimeseries []packedTimeseries
 	sr               *storage.Search
 	tbf              *tmpBlocksFile
+}
+
+// SetEdgeSamplesFilter instructs rss to skip the unpacking of blocks, which aren't needed according to esf.
+//
+// It must be called before RunParallel.
+func (rss *Results) SetEdgeSamplesFilter(esf *EdgeSamplesFilter) {
+	rss.esf = esf
 }
 
 // Len returns the number of results in rss.
@@ -106,7 +117,7 @@ func (tsw *timeseriesWork) do(ctx context.Context, r *Result, workerID uint) err
 		tsw.mustStop.Store(true)
 		return searchutil.AnnotateContextError(ctx)
 	}
-	if err := tsw.pts.Unpack(ctx, r, rss.tbf, rss.tr); err != nil {
+	if err := tsw.pts.Unpack(ctx, r, rss.tbf, rss.tr, rss.esf); err != nil {
 		tsw.mustStop.Store(true)
 		return fmt.Errorf("error during time series unpacking: %w", err)
 	}
@@ -438,15 +449,37 @@ func putTmpStorageBlock(sb *storage.Block) {
 var tmpStorageBlockPool sync.Pool
 
 // Unpack unpacks pts to dst.
-func (pts *packedTimeseries) Unpack(ctx context.Context, dst *Result, tbf *tmpBlocksFile, tr storage.TimeRange) error {
+//
+// If esf is non-nil, then only the blocks needed according to esf are unpacked.
+func (pts *packedTimeseries) Unpack(ctx context.Context, dst *Result, tbf *tmpBlocksFile, tr storage.TimeRange, esf *EdgeSamplesFilter) error {
 	dst.reset()
 	if err := dst.MetricName.Unmarshal(bytesutil.ToUnsafeBytes(pts.metricName)); err != nil {
 		return fmt.Errorf("cannot unmarshal metricName %q: %w", pts.metricName, err)
 	}
+	brs := pts.brs
+	pts.brs = pts.brs[:0]
+	if esf != nil && len(brs) > 1 {
+		brsNeeded := esf.appendNeededBlockRefs(nil, brs, tbf)
+		if len(brsNeeded) < len(brs) {
+			if err := unpackBlockRefs(ctx, dst, brsNeeded, tbf, tr); err != nil {
+				return err
+			}
+			if !esf.DropStaleNaNs || !slices.ContainsFunc(dst.Values, decimal.IsStaleNaN) {
+				return nil
+			}
+			// The caller drops staleness markers, so the needed samples may be located in the skipped blocks.
+			// Fall back to unpacking all the blocks.
+			dst.Values = dst.Values[:0]
+			dst.Timestamps = dst.Timestamps[:0]
+		}
+	}
+	return unpackBlockRefs(ctx, dst, brs, tbf, tr)
+}
+
+func unpackBlockRefs(ctx context.Context, dst *Result, brs []blockRef, tbf *tmpBlocksFile, tr storage.TimeRange) error {
 	sbh := getSortBlocksHeap()
 	var err error
-	sbh.sbs, err = pts.unpackTo(ctx, sbh.sbs[:0], tbf, tr)
-	pts.brs = pts.brs[:0]
+	sbh.sbs, err = unpackTo(ctx, sbh.sbs[:0], brs, tbf, tr)
 	if err != nil {
 		putSortBlocksHeap(sbh)
 		return err
@@ -457,8 +490,8 @@ func (pts *packedTimeseries) Unpack(ctx context.Context, dst *Result, tbf *tmpBl
 	return nil
 }
 
-func (pts *packedTimeseries) unpackTo(ctx context.Context, dst []*sortBlock, tbf *tmpBlocksFile, tr storage.TimeRange) ([]*sortBlock, error) {
-	upwsLen := len(pts.brs)
+func unpackTo(ctx context.Context, dst []*sortBlock, brs []blockRef, tbf *tmpBlocksFile, tr storage.TimeRange) ([]*sortBlock, error) {
+	upwsLen := len(brs)
 	if upwsLen == 0 {
 		// Nothing to do
 		return nil, nil
@@ -474,7 +507,7 @@ func (pts *packedTimeseries) unpackTo(ctx context.Context, dst []*sortBlock, tbf
 		samples := 0
 		tmpBlock := getTmpStorageBlock()
 		var err error
-		for _, br := range pts.brs {
+		for _, br := range brs {
 			initUnpackWork(upw, br)
 			upw.unpack(ctx, tmpBlock)
 			if upw.err != nil {
@@ -507,7 +540,7 @@ func (pts *packedTimeseries) unpackTo(ctx context.Context, dst []*sortBlock, tbf
 
 	// Prepare the work for workers.
 	upws := make([]*unpackWork, upwsLen)
-	for i, br := range pts.brs {
+	for i, br := range brs {
 		upw := getUnpackWork()
 		initUnpackWork(upw, br)
 		upws[i] = upw

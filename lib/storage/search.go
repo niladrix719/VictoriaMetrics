@@ -58,6 +58,14 @@ func (br *BlockRef) RowsCount() int {
 	return int(br.bh.RowsCount)
 }
 
+// TimeRange returns the time range covered by the samples in br.
+func (br *BlockRef) TimeRange() TimeRange {
+	return TimeRange{
+		MinTimestamp: br.bh.MinTimestamp,
+		MaxTimestamp: br.bh.MaxTimestamp,
+	}
+}
+
 // PartRef returns PartRef from br.
 func (br *BlockRef) PartRef() PartRef {
 	return PartRef{

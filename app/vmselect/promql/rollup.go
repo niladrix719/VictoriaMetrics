@@ -218,6 +218,19 @@ var rollupFuncsCanAdjustWindow = map[string]bool{
 	"timestamp":              true,
 }
 
+// rollupFuncsNeedFirstSample contains functions, which need only a single sample per lookbehind window.
+//
+// The value is true if the function needs the first sample and false if it needs the last sample.
+// This allows skipping the unpacking of the remaining samples. See getEdgeSamplesFilter.
+var rollupFuncsNeedFirstSample = map[string]bool{
+	"default_rollup":   false,
+	"first_over_time":  true,
+	"last_over_time":   false,
+	"tfirst_over_time": true,
+	"timestamp":        false,
+	"tlast_over_time":  false,
+}
+
 // rollupFuncsRemoveCounterResets contains functions, which need to call removeCounterResets
 // over input samples before calling the corresponding rollup functions.
 var rollupFuncsRemoveCounterResets = map[string]bool{
