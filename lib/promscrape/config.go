@@ -1235,9 +1235,15 @@ func (swc *scrapeWorkConfig) getScrapeWork(target string, extraLabels, metaLabel
 	mergeLabels(labels, swc, target, extraLabels, metaLabels)
 	discoveredInterval := labels.Get("__scrape_interval__")
 	discoveredTimeout := labels.Get("__scrape_timeout__")
-	var originalLabels *compressedLabels
+	// Do not compress originalLabels before relabeling, since the compression is expensive
+	// and most of the targets can be dropped during relabeling. Dropped targets are compressed
+	// only if they aren't registered at droppedTargetsMap yet.
+	// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/12163
+	var originalLabels *promutil.Labels
 	if !*dropOriginalLabels {
-		originalLabels = newCompressedLabels(labels)
+		originalLabels = promutil.GetLabels()
+		defer promutil.PutLabels(originalLabels)
+		originalLabels.AddFrom(labels)
 	}
 	labels.Labels = swc.relabelConfigs.Apply(labels.Labels, 0)
 	// Remove labels starting from "__meta_" prefix according to https://www.robustperception.io/life-of-a-label/
@@ -1245,7 +1251,7 @@ func (swc *scrapeWorkConfig) getScrapeWork(target string, extraLabels, metaLabel
 
 	if labels.Len() == 0 {
 		// Drop target without labels.
-		droppedTargetsMap.Register(originalLabels, swc.relabelConfigs, targetDropReasonRelabeling, nil)
+		droppedTargetsMap.RegisterLabels(originalLabels, swc.relabelConfigs, targetDropReasonRelabeling, nil)
 		return nil, nil
 	}
 
@@ -1259,14 +1265,14 @@ func (swc *scrapeWorkConfig) getScrapeWork(target string, extraLabels, metaLabel
 		memberNums := getClusterMemberNumsForScrapeWork(bytesutil.ToUnsafeString(bb.B), *clusterMembersCount, *clusterReplicationFactor)
 		scrapeWorkKeyBufPool.Put(bb)
 		if !slices.Contains(memberNums, clusterMemberID) {
-			droppedTargetsMap.Register(originalLabels, swc.relabelConfigs, targetDropReasonSharding, memberNums)
+			droppedTargetsMap.RegisterLabels(originalLabels, swc.relabelConfigs, targetDropReasonSharding, memberNums)
 			return nil, nil
 		}
 	}
 	scrapeURL, address := promrelabel.GetScrapeURL(labels, swc.params)
 	if scrapeURL == "" {
 		// Drop target without URL.
-		droppedTargetsMap.Register(originalLabels, swc.relabelConfigs, targetDropReasonMissingScrapeURL, nil)
+		droppedTargetsMap.RegisterLabels(originalLabels, swc.relabelConfigs, targetDropReasonMissingScrapeURL, nil)
 		return nil, nil
 	}
 	if _, err := url.Parse(scrapeURL); err != nil {
@@ -1396,6 +1402,11 @@ func (swc *scrapeWorkConfig) getScrapeWork(target string, extraLabels, metaLabel
 	// Reduce memory usage by interning all the strings in labels.
 	labelsCopy.InternStrings()
 
+	var originalLabelsCompressed *compressedLabels
+	if originalLabels != nil {
+		originalLabelsCompressed = newCompressedLabels(originalLabels)
+	}
+
 	sw := &ScrapeWork{
 		ScrapeURL:            scrapeURL,
 		ScrapeInterval:       scrapeInterval,
@@ -1404,7 +1415,7 @@ func (swc *scrapeWorkConfig) getScrapeWork(target string, extraLabels, metaLabel
 		HonorLabels:          swc.honorLabels,
 		HonorTimestamps:      swc.honorTimestamps,
 		DenyRedirects:        swc.denyRedirects,
-		OriginalLabels:       originalLabels,
+		OriginalLabels:       originalLabelsCompressed,
 		Labels:               labelsCopy,
 		ExternalLabels:       swc.externalLabels,
 		ProxyURL:             swc.proxyURL,

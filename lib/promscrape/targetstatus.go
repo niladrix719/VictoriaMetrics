@@ -20,7 +20,9 @@ import (
 
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/bytesutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/encoding/zstd"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/fasttime"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
+	"github.com/VictoriaMetrics/VictoriaMetrics/lib/prompb"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promrelabel"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/promutil"
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/stringsutil"
@@ -339,13 +341,27 @@ type droppedTargets struct {
 
 	// totalTargets contains the total number of dropped targets registered via Register() call.
 	totalTargets int
+
+	// nextStaleCleanup is the unix timestamp in seconds when m may contain stale entries.
+	// It is used for limiting the frequency of m scans when m is full.
+	nextStaleCleanup uint64
 }
 
+// droppedTargetStaleTimeout is the duration in seconds after which the dropped target, which isn't registered again,
+// can be replaced by a new dropped target when the number of dropped targets reaches -promscrape.maxDroppedTargets.
+const droppedTargetStaleTimeout = 10 * 60
+
 type droppedTarget struct {
-	originalLabels    *compressedLabels
+	originalLabels *compressedLabels
+	// annotationsHash is the hash of annotation labels, which aren't included into originalLabels.getHashKey().
+	// It is used by RegisterLabels for skipping the compression of unchanged originalLabels.
+	annotationsHash   uint64
 	relabelConfigs    *promrelabel.ParsedConfigs
 	dropReason        targetDropReason
 	clusterMemberNums []int
+
+	// lastSeen is the unix timestamp in seconds for the last registration of the dropped target.
+	lastSeen uint64
 }
 
 type targetDropReason string
@@ -382,27 +398,90 @@ func (dt *droppedTargets) Register(originalLabels *compressedLabels, relabelConf
 		// Do not register target without originalLabels. This is the case when *dropOriginalLabels is set to true.
 		return
 	}
+	dt.register(originalLabels, 0, relabelConfigs, reason, clusterMemberNums)
+}
+
+// RegisterLabels registers dropped target with the given uncompressed originalLabels.
+//
+// It compresses originalLabels only if they differ from the already registered ones,
+// since the compression is expensive and the same targets are dropped on every service discovery update.
+// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/12163
+func (dt *droppedTargets) RegisterLabels(originalLabels *promutil.Labels, relabelConfigs *promrelabel.ParsedConfigs, reason targetDropReason, clusterMemberNums []int) {
+	if originalLabels == nil {
+		// Do not register target without originalLabels. This is the case when *dropOriginalLabels is set to true.
+		return
+	}
+	originalLabels.Sort()
+	key, annotationsHash := getLabelsHashes(originalLabels.GetLabels())
+	now := fasttime.UnixTimestamp()
+	dt.mu.Lock()
+	e, ok := dt.m[key]
+	if ok && e.annotationsHash == annotationsHash {
+		e.relabelConfigs = relabelConfigs
+		e.dropReason = reason
+		e.clusterMemberNums = clusterMemberNums
+		e.lastSeen = now
+		dt.m[key] = e
+		dt.mu.Unlock()
+		return
+	}
+	if !ok && !dt.hasFreeSlotLocked(now) {
+		// Do not spend CPU on compressing originalLabels for the target, which cannot be stored.
+		dt.totalTargets++
+		dt.mu.Unlock()
+		return
+	}
+	dt.mu.Unlock()
+	dt.register(newCompressedLabels(originalLabels), annotationsHash, relabelConfigs, reason, clusterMemberNums)
+}
+
+func (dt *droppedTargets) register(originalLabels *compressedLabels, annotationsHash uint64, relabelConfigs *promrelabel.ParsedConfigs, reason targetDropReason, clusterMemberNums []int) {
 	// It is better to have hash collisions instead of spending additional CPU on originalLabels.String() call.
 	key := originalLabels.getHashKey()
+	now := fasttime.UnixTimestamp()
 	dt.mu.Lock()
+	defer dt.mu.Unlock()
 	if _, ok := dt.m[key]; !ok {
 		dt.totalTargets++
+		if !dt.hasFreeSlotLocked(now) {
+			return
+		}
 	}
 	dt.m[key] = droppedTarget{
 		originalLabels:    originalLabels,
+		annotationsHash:   annotationsHash,
 		relabelConfigs:    relabelConfigs,
 		dropReason:        reason,
 		clusterMemberNums: clusterMemberNums,
+		lastSeen:          now,
 	}
-	if len(dt.m) > *maxDroppedTargets {
-		for k := range dt.m {
+}
+
+// hasFreeSlotLocked returns true if a new dropped target can be added to dt.m.
+//
+// When dt.m is full, the dropped targets, which weren't registered during the last droppedTargetStaleTimeout seconds,
+// are removed in order to free up space for new targets, such as targets for newly created pods.
+// Already registered targets aren't replaced by new targets, since this would result in
+// continuous compression of originalLabels for all the dropped targets when their number exceeds -promscrape.maxDroppedTargets.
+// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/12163
+func (dt *droppedTargets) hasFreeSlotLocked(now uint64) bool {
+	if len(dt.m) < *maxDroppedTargets {
+		return true
+	}
+	if now < dt.nextStaleCleanup {
+		return false
+	}
+	deadline := now - min(now, droppedTargetStaleTimeout)
+	minLastSeen := now
+	for k, e := range dt.m {
+		if e.lastSeen < deadline {
 			delete(dt.m, k)
-			if len(dt.m) <= *maxDroppedTargets {
-				break
-			}
+			continue
 		}
+		minLastSeen = min(minLastSeen, e.lastSeen)
 	}
-	dt.mu.Unlock()
+	dt.nextStaleCleanup = minLastSeen + droppedTargetStaleTimeout
+	return len(dt.m) < *maxDroppedTargets
 }
 
 func (dt *droppedTargets) getTotalTargets() int {
@@ -736,10 +815,7 @@ func newCompressedLabels(src *promutil.Labels) *compressedLabels {
 	for _, label := range srcLabels {
 		// account size for 4 quoutes + : and ,
 		sizeNeeded += len(label.Name) + len(label.Value) + 6
-		// exclude annotations from hash generation
-		// annotations are mutable and should not be used for objects identification
-		// See this issue: https://github.com/VictoriaMetrics/VictoriaMetrics/issues/8626
-		if strings.HasPrefix(label.Name, "__meta_kubernetes_") && strings.Contains(label.Name, "_annotation_") {
+		if isAnnotationLabel(label.Name) {
 			continue
 		}
 		_, _ = d.WriteString(label.Name)
@@ -797,6 +873,40 @@ func newCompressedLabels(src *promutil.Labels) *compressedLabels {
 
 	return cls
 }
+
+// isAnnotationLabel returns true if the label with the given name contains Kubernetes annotation.
+//
+// Annotations are excluded from the hash key, since they are mutable and must not be used for objects identification.
+// See https://github.com/VictoriaMetrics/VictoriaMetrics/issues/8626
+func isAnnotationLabel(name string) bool {
+	const prefix = "__meta_kubernetes_"
+	return strings.HasPrefix(name, prefix) && strings.Contains(name[len(prefix)-1:], "_annotation_")
+}
+
+// getLabelsHashes returns the hash key for the given sorted labels, which is identical to compressedLabels.getHashKey(),
+// and the hash of annotation labels, which are excluded from the hash key.
+func getLabelsHashes(labels []prompb.Label) (uint64, uint64) {
+	// Hash the concatenated labels at once instead of writing every label to xxhash.Digest,
+	// since this is much faster for big number of short labels. The result is identical to xxhash.Digest.
+	bbKey := labelsHashBufPool.Get()
+	bbAnnotations := labelsHashBufPool.Get()
+	for _, label := range labels {
+		bb := bbKey
+		if isAnnotationLabel(label.Name) {
+			bb = bbAnnotations
+		}
+		bb.B = append(bb.B, label.Name...)
+		bb.B = append(bb.B, label.Value...)
+	}
+	key, annotationsHash := xxhash.Sum64(bbKey.B), xxhash.Sum64(bbAnnotations.B)
+	bbKey.Reset()
+	bbAnnotations.Reset()
+	labelsHashBufPool.Put(bbKey)
+	labelsHashBufPool.Put(bbAnnotations)
+	return key, annotationsHash
+}
+
+var labelsHashBufPool bytesutil.ByteBufferPool
 
 // appendHex16 is an equvialent for fmt.Sprintf("%016x", uintptr(unsafe.Pointer(cls)))
 // but with zero allocations
