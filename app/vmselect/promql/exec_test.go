@@ -10587,6 +10587,117 @@ func TestExecSuccess(t *testing.T) {
 		resultExpected := []netstorage.Result{r1, r2, r3, r4}
 		f(q, resultExpected)
 	})
+	t.Run(`many series or series with the same name as at the left side`, func(t *testing.T) {
+		//load 1m
+		//    foo{job="a1", a="a"} 0 0 _ _ _
+		//    foo{job="a2", a="a"} _ _ 0 0 0
+		//    bar{job="a1", a="a"} 1 1 1 1 1
+		//
+		//eval range from 0 to 4m step 1m foo or on (a) bar
+		//    foo{job="a1", a="a"} 0 0 _ _ _
+		//    foo{job="a2", a="a"} _ _ 0 0 0
+		// https://github.com/VictoriaMetrics/VictoriaMetrics/issues/12253
+		t.Parallel()
+		q := `(
+			label_set(time()<=1200, "job", "a1", "a", "a"),
+			label_set(time()>1200, "job", "a2", "a", "a"),
+		) or on(a) (
+			label_set(time()+1, "job", "a1", "a", "a"),
+		)`
+		r1 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{1000, 1200, nan, nan, nan, nan},
+			Timestamps: timestampsExpected,
+		}
+		r1.MetricName.Tags = []storage.Tag{
+			{Key: []byte("a"), Value: []byte("a")},
+			{Key: []byte("job"), Value: []byte("a1")},
+		}
+		r2 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{nan, nan, 1400, 1600, 1800, 2000},
+			Timestamps: timestampsExpected,
+		}
+		r2.MetricName.Tags = []storage.Tag{
+			{Key: []byte("a"), Value: []byte("a")},
+			{Key: []byte("job"), Value: []byte("a2")},
+		}
+		resultExpected := []netstorage.Result{r1, r2}
+		f(q, resultExpected)
+	})
+	t.Run(`many series or many series with merge`, func(t *testing.T) {
+		//load 1m
+		//    foo{job="a1", a="a"} 0 0 1 1 0
+		//    foo{job="a2", a="a"} 1 1 1 0 0
+		//    foo{job="a3", a="a"} 1 1 1 1 1
+		//
+		//eval range from 0 to 4m step 1m (foo{job=~"a1|a2"} == 0) or on (a) (foo{job=~"a2|a3"} == 1)
+		//    foo{job="a1", a="a"} 0 0 _ _ 0
+		//    foo{job="a2", a="a"} _ _ 1 0 0
+		//    foo{job="a3", a="a"} _ _ 1 _ _
+		// https://github.com/prometheus/prometheus/tree/main/promql/promqltest
+		t.Parallel()
+		q := `(
+			label_set(time()>=1600, "job", "a2", "a", "a"),
+			label_set(time()!=1400, "job", "a1", "a", "a"),
+		) or on(a) (
+			label_set(time()+1, "job", "a2", "a", "a"),
+			label_set(time()+2, "job", "a3", "a", "a"),
+		)`
+		r1 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{1000, 1200, nan, 1600, 1800, 2000},
+			Timestamps: timestampsExpected,
+		}
+		r1.MetricName.Tags = []storage.Tag{
+			{Key: []byte("a"), Value: []byte("a")},
+			{Key: []byte("job"), Value: []byte("a1")},
+		}
+		r2 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{nan, nan, 1401, 1600, 1800, 2000},
+			Timestamps: timestampsExpected,
+		}
+		r2.MetricName.Tags = []storage.Tag{
+			{Key: []byte("a"), Value: []byte("a")},
+			{Key: []byte("job"), Value: []byte("a2")},
+		}
+		r3 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{nan, nan, 1402, nan, nan, nan},
+			Timestamps: timestampsExpected,
+		}
+		r3.MetricName.Tags = []storage.Tag{
+			{Key: []byte("a"), Value: []byte("a")},
+			{Key: []byte("job"), Value: []byte("a3")},
+		}
+		resultExpected := []netstorage.Result{r1, r2, r3}
+		f(q, resultExpected)
+	})
+	t.Run(`scalar and series or on() scalar`, func(t *testing.T) {
+		// the right scalar must be merged with the left scalar when the left side contains other series
+		// https://github.com/VictoriaMetrics/VictoriaMetrics/issues/12253
+		t.Parallel()
+		q := `(
+			time()<=1200,
+			label_set(time()>1600, "a", "a"),
+		) or on() vector(0)`
+		r1 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{1000, 1200, 0, 0, nan, nan},
+			Timestamps: timestampsExpected,
+		}
+		r2 := netstorage.Result{
+			MetricName: metricNameExpected,
+			Values:     []float64{nan, nan, nan, nan, 1800, 2000},
+			Timestamps: timestampsExpected,
+		}
+		r2.MetricName.Tags = []storage.Tag{
+			{Key: []byte("a"), Value: []byte("a")},
+		}
+		resultExpected := []netstorage.Result{r1, r2}
+		f(q, resultExpected)
+	})
 	// utf-8 quoted
 	t.Run(`sum(multi-vector) by (__name__)`, func(t *testing.T) {
 		t.Parallel()

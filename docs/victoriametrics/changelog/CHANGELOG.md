@@ -26,6 +26,8 @@ See also [LTS releases](https://docs.victoriametrics.com/victoriametrics/lts-rel
 
 ## tip
 
+* BUGFIX: [vmsingle](https://docs.victoriametrics.com/victoriametrics/single-server-victoriametrics/) and `vmselect` in [VictoriaMetrics cluster](https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/): return the same results as Prometheus from range queries with [MetricsQL](https://docs.victoriametrics.com/victoriametrics/metricsql/) `or` operator when the left side contains multiple series with matching labels. Previously, queries such as `x offset 1d or on(host) x offset 7d` could return outdated series from the right side alongside the series, which replaced them at the left side. Such queries could also return different results on every execution or fail with the `duplicate output timeseries` error. See [#12253](https://github.com/VictoriaMetrics/VictoriaMetrics/issues/12253).
+
 ## [v1.159.0](https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.159.0)
 
 Released at 2026-12-21
